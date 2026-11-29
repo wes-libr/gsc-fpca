@@ -1,5 +1,6 @@
 basis_setup_sparse=function(time_sparse,nknots=rep(1,length(time_sparse[[1]])),
-                            orth=FALSE,delta=1/10000,plotit=TRUE){
+                            orth=FALSE,delta=1/10000,plotit=TRUE,knots_fixed=NULL){
+  # knots_fixed: optional interior knots on the scaled time range, used in place of the knots placed from the observed times
   
   
   #orth=FALSE
@@ -44,6 +45,7 @@ basis_setup_sparse=function(time_sparse,nknots=rep(1,length(time_sparse[[1]])),
       }
     }	
     knots[[p]]=as.vector(knots[[p]])
+    if(!is.null(knots_fixed)) knots[[p]]=as.vector(knots_fixed)
   }
   
   phi_t_cont=list()

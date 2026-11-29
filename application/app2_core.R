@@ -14,7 +14,18 @@ orig_cols <- c("visit", "sri24_icv_brain_volume", "site", "sex", "visit_age", "r
 # covs_t: covariates with age-varying effects Gamma_j(t), one spline coefficient vector each (X_sparse in the sampler).
 # covs_c: covariates with constant effects beta (X_sparse_c); values may change from visit to visit (site, scanner, study year).
 defaults <- list(label = "x", outcome = "sf_bilat", Q = 1, amax = 21, discont = "itt", controls = "all", covs_t = c("icv_baseline", "sexF", "race_labelBlack", "race_labelAsian", "race_labelWhite"), covs_c = NULL,
-                 nloop = 2500, burnin = 500, thin = 1, seed = 20261104, psloo = 0, placebo = FALSE, fake = FALSE, keep_draws = TRUE, want = NULL)
+                 nloop = 2500, burnin = 500, thin = 1, seed = 20261104, psloo = 0, placebo = FALSE, fake = FALSE, keep_draws = TRUE, want = NULL,
+                 # Options added for the method comparison and the basis and prior sensitivity analyses; the defaults reproduce the earlier results exactly.
+                 #   placebo: FALSE, TRUE (hold out the last pre-treatment visit) or 2 (hold out the last two where at least one remains)
+                 #   nknots: interior knots of the cubic B-spline basis, placed from the observed times; knots: interior knots given on the scaled age range instead
+                 #   c_omega: prior variance of the spline coefficients; eta: inverse-gamma shape and rate
+                 #   fit_amax: learn the components from untreated visits up to this age while treated units and the ATT keep the window ending at amax
+                 #   data_only: return the prepared analysis data, with the rows to be predicted marked, without fitting (used by compare_methods.R)
+                 #   keep_fit: also save posterior means of the fitted model in the spline basis (used by sim_ncanda.R)
+                 #   onset_bins: ATT by time since the onset visit; unit_weighted: ATT with treated participants weighted equally
+                 #   nu_covs: features of a treated unit's design on which its prior mean score depends (Remark S4 of Appendix C), any of
+                 #     "onset" (age at the first treated visit), "base" (age at the first visit) and "npre" (number of pre-treatment visits)
+                 nknots = 3, c_omega = 1, eta = c(0.01, 0.01), fit_amax = NULL, data_only = FALSE, nu_covs = NULL)
 
 prep_data <- function(o) {
   d <- M[complete.cases(M[, orig_cols]), ]
@@ -23,7 +34,17 @@ prep_data <- function(o) {
   # later crossing outside the analysis window (for the "no_later" control set)
   crossed_any <- tapply(d$binge12, d$id, max)
   crossed_later <- tapply(d$binge12 * (d$visit_age > o$amax), d$id, max)
-  d <- d[d$visit_age >= 12 & d$visit_age <= o$amax, ]
+  if (is.null(o$fit_amax)) {
+    d <- d[d$visit_age >= 12 & d$visit_age <= o$amax, ]
+  } else {
+    # Treated units are those with an analyzed treated visit by age amax, and they keep the window ending at amax. Every other unit
+    # contributes its untreated visits up to fit_amax, so that the ages near amax are interior to the basis.
+    stopifnot(o$fit_amax > o$amax, o$discont == "itt", o$controls == "all")
+    d <- d[d$visit_age >= 12 & d$visit_age <= o$fit_amax & !is.na(d[[o$outcome]]), ]
+    tr_win <- tapply(d$binge12 * (d$visit_age <= o$amax), d$id, max)
+    is_tr <- tr_win[as.character(d$id)] > 0
+    d <- d[ifelse(is_tr, d$visit_age <= o$amax, d$binge12 == 0), ]
+  }
   # outcome must be observed
   d <- d[!is.na(d[[o$outcome]]), ]
   for (v in intersect(c("ses_parent_yoe_b", "fh_alc_density_b", "pds_b"), c(o$covs_t, o$covs_c))) NULL
@@ -54,6 +75,12 @@ prep_data <- function(o) {
   } else if (o$controls == "zero") {
     anyb <- tapply(d$binge > 0, d$id, any)
     drop <- con_ids[anyb[as.character(con_ids)]]
+    d <- d[!d$id %in% drop, ]; counts$control_dropped <- length(drop)
+  } else if (o$controls == "strict") {
+    # drop controls who reported 12+ episodes by age amax at a visit that is not analyzed (no usable scan), so that all of
+    # their analyzed visits precede that report
+    rep_any <- tapply(M$binge12 * (M$visit_age <= o$amax), M$id, max, na.rm = TRUE)
+    drop <- con_ids[rep_any[as.character(con_ids)] > 0]
     d <- d[!d$id %in% drop, ]; counts$control_dropped <- length(drop)
   }
   d
@@ -115,13 +142,19 @@ run_app <- function(opt) {
   d <- d[!d$id %in% miss_units, ]
   # standardize over analysis rows, as in the original script
   for (v in need) if (!v %in% c("sexF", "race_labelBlack", "race_labelAsian", "race_labelWhite", "race_labelOther", "siteB", "siteC", "siteD", "siteE")) d[[v]] <- as.numeric(scale(d[[v]]))
-  y0 <- d[[o$outcome]]; center <- mean(y0); sc <- sd(y0); d$y <- (y0 - center) / sc
+  y0 <- d[[o$outcome]]; ref <- if (is.null(o$fit_amax)) rep(TRUE, nrow(d)) else d$visit_age <= o$amax   # with fit_amax, standardize by the visits of the usual window
+  center <- mean(y0[ref]); sc <- sd(y0[ref]); d$y <- (y0 - center) / sc
   d$group <- ifelse(d$binge12 == 1, "exposed", "control")
+  d$held <- 0   # held-out pre-treatment visits: 1 = last, 2 = second to last
   if (o$placebo) for (i in unique(d$id[d$binge12 == 1])) {
     w <- which(d$id == i & d$binge12 == 0)
-    if (length(w) >= 2) d$group[w[which.max(d$visit_age[w])]] <- "exposed"
+    if (length(w) >= 2) {
+      w <- w[order(d$visit_age[w], decreasing = TRUE)]; h <- min(as.numeric(o$placebo), length(w) - 1)
+      d$group[w[1:h]] <- "exposed"; d$held[w[1:h]] <- 1:h
+    }
   }
   rng <- range(d$visit_age); d$age2 <- (d$visit_age - rng[1]) / (rng[2] - rng[1])
+  if (isTRUE(o$data_only)) return(d)
   ctl <- d[d$group == "control", ]; ctl <- ctl[order(ctl$id, ctl$visit), ]
   ids <- sort(unique(ctl$id)); N <- length(ids)
   ex_ids <- sort(unique(d$id[d$group == "exposed"]))
@@ -130,8 +163,8 @@ run_app <- function(opt) {
   sp <- split(ctl, ctl$id)[as.character(ids)]
   Y <- lapply(sp, function(x) matrix(x$y, ncol = 1)); Tm <- lapply(sp, function(x) x$age2)
   Xt <- lapply(sp, function(x) as.matrix(x[, covs_t, drop = FALSE])); Xc <- lapply(sp, function(x) as.matrix(x[, covs_c, drop = FALSE]))
-  nknots <- 3; K <- nknots + 4
-  bs_ <- basis_setup_sparse(lapply(Tm, list), nknots, delta = 1/1000, plotit = FALSE, orth = FALSE)
+  nknots <- if (is.null(o$knots)) o$nknots else length(o$knots); K <- nknots + 4
+  bs_ <- basis_setup_sparse(lapply(Tm, list), nknots, delta = 1/1000, plotit = FALSE, orth = FALSE, knots_fixed = o$knots)
   phi_t <- bs_[[3]][[1]]; phi_cont <- bs_[[5]][[1]]
   Q <- o$Q
   if (!is.null(o$holdout)) {
@@ -142,8 +175,15 @@ run_app <- function(opt) {
                    array(0, dim = c(Q, N)), array(0, dim = c(K, Q)), diag(rep(1, Q), Q), 0.1, diag(rep(1, Q), Q), 1, 1, 1, 1, 1, 1, 1, est_beta_c, 1, bc2, 0)
     return(list(ll = f2[[9]][o$holdout, ]))
   }
+  Znu <- NULL
+  if (!is.null(o$nu_covs)) {
+    # prior mean of treated scores Psi z_i, with z_i = (1, design features standardized over the treated units)
+    stopifnot(o$psloo == 0, sum(bc == 0) > 2)
+    feat <- t(sapply(ids[bc == 0], function(i) { x <- d[d$id == i, ]; c(onset = min(x$visit_age[x$group == "exposed"]), base = min(x$visit_age), npre = sum(x$group == "control")) }))
+    Znu <- matrix(0, N, 1 + length(o$nu_covs)); Znu[bc == 0, ] <- cbind(1, scale(feat[, o$nu_covs, drop = FALSE]))
+  }
   fit <- run_mcmc(o$nloop, o$burnin, o$thin, Y, Tm, Xt, Xc, phi_t, array(0, dim = c(K, 1)), matrix(0, K, length(covs_t)), array(0, length(covs_c)),
-                  array(0, dim = c(Q, N)), array(0, dim = c(K, Q)), diag(rep(1, Q), Q), 0.1, diag(rep(1, Q), Q), 1, 1, 1, 1, 1, 1, 1, est_beta_c, o$psloo, bc)
+                  array(0, dim = c(Q, N)), array(0, dim = c(K, Q)), diag(rep(1, Q), Q), 0.1, diag(rep(1, Q), Q), o$c_omega, 1, 1, 1, 1, 1, 1, est_beta_c, o$psloo, bc, 2, o$eta[1], o$eta[2], Znu)
   S <- length(fit[[1]])
   # post-treatment and pre-treatment rows of treated units
   df <- d[d$id %in% ex_ids & d$id %in% ids, ]; df <- df[order(df$id, df$visit), ]
@@ -164,6 +204,9 @@ run_app <- function(opt) {
   bins <- list()
   if (o$placebo) {
     bins[["placebo"]] <- df$group == "exposed" & df$binge12 == 0
+    if (as.numeric(o$placebo) > 1) for (h in 1:as.numeric(o$placebo)) bins[[sprintf("placebo h%d", h)]] <- df$held == h
+    # the post-treatment visits, predicted without the held-out visits: a check on anticipation in the last pre-treatment visits
+    bins[["post, held-out visits not used"]] <- df$binge12 == 1
   } else {
     yr <- floor(df$T_scaled + .5); ispost <- df$group == "exposed"
     for (k in 1:5) bins[[sprintf("year %d", k)]] <- ispost & yr == k
@@ -173,6 +216,15 @@ run_app <- function(opt) {
       bins[["age<=19"]] <- ispost & df$visit_age <= 19; bins[["age 19-20"]] <- ispost & df$visit_age > 19 & df$visit_age <= 20
       bins[["age 20-20.5"]] <- ispost & df$visit_age > 20 & df$visit_age <= 20.5; bins[["age 20.5-20.8"]] <- ispost & df$visit_age > 20.5 & df$visit_age <= 20.8; bins[["age>20.8"]] <- ispost & df$visit_age > 20.8
       bins[["all age<=20.5"]] <- ispost & df$visit_age <= 20.5; bins[["all age<=20.8"]] <- ispost & df$visit_age <= 20.8
+    }
+    if (isTRUE(o$onset_bins)) {
+      # time since the first analyzed visit at or after the first report (the onset visit), and order of post-treatment visits
+      onset <- tapply(df$visit_age[ispost], df$id[ispost], min); t_on <- floor(df$visit_age - onset[as.character(df$id)] + .5)
+      ordp <- ave(as.numeric(ispost), df$id, FUN = cumsum)
+      bins[["onset visit"]] <- ispost & ordp == 1
+      for (k in 1:3) bins[[sprintf("onset +%d", k)]] <- ispost & ordp > 1 & t_on == k
+      bins[["onset +4 or more"]] <- ispost & ordp > 1 & t_on >= 4
+      bins[["after the onset visit"]] <- ispost & ordp > 1
     }
   }
   att <- list(); draws <- list()
@@ -188,15 +240,24 @@ run_app <- function(opt) {
       draws[[paste(c("gsc0", "gsc1")[mm + 1], nm)]] <- dr
     }
   }
+  if (!o$placebo && isTRUE(o$unit_weighted)) {
+    # the same average with each treated participant weighted equally, whatever the number of post-treatment visits
+    b <- bins[["all"]]; idf <- factor(df$id[b]); nvis <- as.vector(table(idf)); U <- length(nvis)
+    for (mm in 0:1) {
+      Fm <- if (mm == 0) Fit0 else Fit1; dr <- colMeans(rowsum(df$y[b] - Fm[b, , drop = FALSE], idf) / nvis); dp <- dr - rnorm(S, 0, sqrt(sg * sum(1 / nvis) / U^2))
+      att[[length(att) + 1]] <- data.frame(label = o$label, method = c("gsc0", "gsc1")[mm + 1], bin = "all, unit-weighted", n = sum(b), units = U, est = mean(dr), med = median(dr),
+        fit_lo = quantile(dr, .025, names = FALSE), fit_hi = quantile(dr, .975, names = FALSE), lo = quantile(dp, .025, names = FALSE), hi = quantile(dp, .975, names = FALSE), post_sd = sd(dr), pred_sd = sd(dp), p_neg = mean(dp < 0), sc = sc)
+    }
+  }
   att <- do.call(rbind, att)
   # optional (save_units = TRUE): posterior-mean post-treatment difference for each observation. Participant level: it stays in res2/, which is not committed.
   unit_post <- if (isTRUE(o$save_units) && !o$placebo) data.frame(id = df$id[bins[["all"]]], diff = rowMeans(df$y[bins[["all"]]] - Fit1[bins[["all"]], , drop = FALSE])) else NULL
   D_s <- t(sapply(fit[[3]], function(x) diag(as.matrix(x)))); if (Q == 1) D_s <- t(D_s)
-  Nu <- t(sapply(fit[[11]], function(x) as.vector(x))); if (Q == 1) Nu <- t(Nu)
+  Nu <- t(sapply(fit[[11]], function(x) as.vector(x[, 1]))); if (Q == 1) Nu <- t(Nu)   # with nu_covs: the mean at the average design
   # covariance function draws on an age grid
   ga <- round(seq(0, 1, length.out = 7) * 1000) + 1; Pg <- phi_cont[, ga, drop = FALSE]
   # treated mean expressed on the outcome scale, invariant to rotation and sign of the FPCs: f(t)'nu on the age grid
-  NuF <- t(sapply(1:S, function(s) as.vector(t(Pg) %*% fit[[6]][[s]] %*% fit[[11]][[s]])))
+  NuF <- t(sapply(1:S, function(s) as.vector(t(Pg) %*% fit[[6]][[s]] %*% fit[[11]][[s]][, 1, drop = FALSE])))
   Cv <- t(sapply(1:S, function(s) { Ff <- t(Pg) %*% fit[[6]][[s]]; Cm <- Ff %*% fit[[3]][[s]] %*% t(Ff); c(diag(Cm), Cm[1, 7], Cm[1, 4], Cm[4, 7]) }))
   gi <- seq(1, 1001, by = 5); Pc <- phi_cont[, gi, drop = FALSE]; Cbar <- matrix(0, length(gi), length(gi))
   for (s_ in 1:S) { Ff <- t(Pc) %*% fit[[6]][[s_]]; Cbar <- Cbar + Ff %*% fit[[3]][[s_]] %*% t(Ff) / S }
@@ -205,9 +266,15 @@ run_app <- function(opt) {
     N = N, Ntr = sum(bc == 0), Nco = sum(bc == 1), no_pre = length(no_pre), miss_units = length(miss_units), rows = nrow(d), rows_ctl = nrow(ctl), n_post = sum(df$group == "exposed"), center = center, sc = sc, rng_lo = rng[1], rng_hi = rng[2],
     sigma2 = mean(sg), sigma2_lo = quantile(sg, .025, names = FALSE), sigma2_hi = quantile(sg, .975, names = FALSE), d1 = mean(D_s[, 1]), nu1 = mean(Nu[, 1]), nu1_lo = quantile(Nu[, 1], .025, names = FALSE), nu1_hi = quantile(Nu[, 1], .975, names = FALSE),
     nu1_sd = mean(Nu[, 1] / sqrt(D_s[, 1])), nu1_sd_lo = quantile(Nu[, 1] / sqrt(D_s[, 1]), .025, names = FALSE), nu1_sd_hi = quantile(Nu[, 1] / sqrt(D_s[, 1]), .975, names = FALSE), S = S, seed = o$seed, placebo = o$placebo)
-  out <- list(att = att, meta = meta, draws = draws, sigma2 = sg, D = D_s, Nu = Nu, Cov = Cv, NuF = NuF, age_grid = rng[1] + (rng[2] - rng[1]) * (ga - 1) / 1000, eig_share = ec$values[1:Q] / sum(ec$values), eig_fun = ec$vectors[, 1:Q, drop = FALSE] / sqrt(5 / 1000), eig_age = rng[1] + (rng[2] - rng[1]) * (gi - 1) / 1000)
+  out <- list(knots = bs_[[1]][[1]], att = att, meta = meta, draws = draws, sigma2 = sg, D = D_s, Nu = Nu, Cov = Cv, NuF = NuF, age_grid = rng[1] + (rng[2] - rng[1]) * (ga - 1) / 1000, eig_share = ec$values[1:Q] / sum(ec$values), eig_fun = ec$vectors[, 1:Q, drop = FALSE] / sqrt(5 / 1000), eig_age = rng[1] + (rng[2] - rng[1]) * (gi - 1) / 1000)
   if (o$psloo == 1) { out$loo <- elpd_cut(fit[[9]], bc == 1) }
   out$unit_post <- unit_post
+  # optional (keep_fit = TRUE): posterior means of the fitted model in the spline basis, with the prepared rows, for sim_ncanda.R.
+  # The rows are participant level: they stay in res2/, which is not committed.
+  if (isTRUE(o$keep_fit)) out$fitsum <- list(mu = Reduce(`+`, fit[[2]]) / S, Gam = Reduce(`+`, fit[[7]]) / S,
+    Sig = Reduce(`+`, lapply(1:S, function(s) fit[[6]][[s]] %*% fit[[3]][[s]] %*% t(fit[[6]][[s]]))) / S,
+    Tnu = Reduce(`+`, lapply(1:S, function(s) fit[[6]][[s]] %*% fit[[11]][[s]][, 1, drop = FALSE])) / S, sigma2 = mean(sg), phi_cont = phi_cont, rng = rng, center = center, sc = sc, covs_t = covs_t,
+    rows = d[, c("id", "visit", "visit_age", "age2", "binge12", "group", covs_t)])
   saveRDS(out, file.path("res2", paste0(o$label, ".rds")))
   write.csv(att, file.path("res2", paste0(o$label, "_att.csv")), row.names = FALSE)
   out

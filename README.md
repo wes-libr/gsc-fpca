@@ -130,6 +130,31 @@ Rscript scanner_check/figures.R             # estimates_by_adjustment.csv and ic
 
 Fits go to `res2/`, aggregate tables to `scanner_check/out/` and figures to `scanner_check/fig/`. `desc.R` also saves `scanner_check/d_icv.rds`, which is participant level: keep it private. `desc.R` and `fe_check.R` need the `sandwich` and `lmtest` packages.
 
+### Comparison with estimators that assume parallel trends (Section 4, Figure 10, Appendix E)
+
+These scripts compare GSC-FPCA with difference-in-differences by imputation, mixed models and mixed-model imputation (`compare_methods.R`), in the analysis sample, with pseudo-treatments assigned to never-treated participants, and in a simulation calibrated to the fitted model. Run them from `application/`, after `build_ext.R` and `queue_first_onset_k3.R`:
+
+```sh
+Rscript queue_revision.R 1                 # further GSC-FPCA fits: two held-out visits, basis and prior sensitivity, components to age 25,
+                                           #   race coding, stricter controls, prior mean depending on the design, total gray and white matter,
+                                           #   leave-one-out for intracranial volume
+Rscript compare_real.R sf_bilat            # the comparison estimators on the analysis sample (also sri24_icv_brain_volume, _gm, _wm)
+Rscript queue_pseudo.R 1 1 200 base        # GSC-FPCA with 200 pseudo-treatment assignments, k = 3 and k = 1 (sets siteyear, baseage, long, icv: checks)
+Rscript pseudo_compare.R sf_bilat 1 200    # the comparison estimators on the same assignments (also the three tissue volumes)
+Rscript -e 'source("app2_core.R"); run_app(list(label = "k3_keep", Q = 3, seed = 20264104, nloop = 5500, burnin = 500, keep_fit = TRUE))'   # fitted model for the simulation (res2/k3_keep.rds)
+Rscript sim_ncanda.R 0 1 100               # simulation calibrated to the application: delta = 0, 0.5 and 1
+Rscript sim_ncanda.R 0.5 1 100
+Rscript sim_ncanda.R 1 1 25
+Rscript make_compare_tables.R              # compare_out/: estimates, pseudo-treatment and simulation summaries
+Rscript make_revision_tables.R             # compare_out/: further rows of the sensitivity table, estimates by time since the onset visit
+Rscript residual_variogram.R               # compare_out/variogram.csv: residual variogram of the controls (check for serial correlation)
+Rscript make_compare_figure.R              # compare_out/FigureCompare.png (Figure 10)
+python3 make_appendix_text.py              # compare_out/text/: Appendix E (gsc_fpca_comparison.tex) and the passages of Section 4 that quote these results
+python3 make_revision_text.py              # compare_out/text/: the new rows of the sensitivity table and their description
+```
+
+New options of `run_app()` in `app2_core.R` used here: `placebo = 2` (hold out the last two pre-treatment visits), `knots` and `nknots`, `c_omega` and `eta` (priors), `fit_amax` (components from untreated visits to a later age), `controls = "strict"`, `nu_covs` (prior mean of treated scores depending on features of the design; the sampler takes them as `Z_nu`), `onset_bins`, `unit_weighted`, `keep_fit` and `data_only`. With their defaults the saved fits are reproduced exactly. `res2/`, `res_cmp/` and `res_sim/` hold fits and per-assignment results and are not committed; `compare_out/` holds aggregates only.
+
 ### Appendix C
 
 ```sh

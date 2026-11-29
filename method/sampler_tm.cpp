@@ -18,10 +18,12 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
               List phi_t, arma::vec Mu,arma::mat Beta,arma::vec Beta_c, arma::mat Alpha, arma::mat Theta, 
               arma::mat D, arma::vec Sigma_omega, arma::mat Sigma_alpha, 
               double c_omega, int est_mu, int est_alpha, int est_d, 
-              int est_sigma_omega, int est_theta,int est_beta,int est_beta_c,int PSLOO,arma::vec b_control,int loo_treated_mean=2) {
-  
-  double eta1_eps=0.01;
-  double eta2_eps=0.01;
+              int est_sigma_omega, int est_theta,int est_beta,int est_beta_c,int PSLOO,arma::vec b_control,int loo_treated_mean=2,
+              double eta1_eps=0.01, double eta2_eps=0.01, Rcpp::Nullable<Rcpp::NumericMatrix> Z_nu = R_NilValue) {
+  // eta1_eps, eta2_eps: shape and rate of the inverse-gamma priors on the score variances and the error variance
+  // Z_nu: optional design for the treated mean, one row per unit (rows of controls are ignored). With Z_nu, treated scores
+  // have prior mean Psi z_i, where z_i is the unit's row and Psi (number of FPCs by number of columns) has a flat prior.
+  // Without it, z_i = 1 and Psi is the common treated mean nu. The treated leave-one-out density assumes a common mean.
   
   int N = Y_sparse.size();
   int N_c = arma::sum(b_control);
@@ -33,6 +35,10 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
   
   List ALPHA_array, MU_array, D_array, SIGMA_OMEGA_array, THETA_array,BETA_array,BETA_c_array,ALPHA_TM_array,NU_array;
   arma::vec Nu = arma::zeros(sum_Q);
+  arma::mat Znu = arma::ones(N, 1);
+  if (Z_nu.isNotNull()) Znu = Rcpp::as<arma::mat>(Z_nu);
+  int p_nu = Znu.n_cols;
+  arma::mat Psi = arma::zeros(sum_Q, p_nu);
   arma::mat Alpha_tm = Alpha;
   int array_ind = 0;
   
@@ -297,8 +303,8 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
     if (est_alpha == 1) {
       int cols = Beta.n_cols;
       arma::mat Dinv = arma::inv(Sigma_alpha);
-      arma::mat G = arma::zeros(sum_Q, sum_Q);
-      arma::vec b = arma::zeros(sum_Q);
+      arma::mat G = arma::zeros(sum_Q * p_nu, sum_Q * p_nu);
+      arma::vec b = arma::zeros(sum_Q * p_nu);
       std::vector<arma::mat> R_list;
       for (int i = 0; i < N; i++) {
         if(b_control[i]==1) continue;
@@ -318,8 +324,10 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
         Omega_i = 0.5 * (Omega_i + Omega_i.t());
         arma::vec a_i = Omega_i * trans(F_i) * u_i / Sigma_omega(0);
         arma::mat R_i = Omega_i * Dinv;
-        G += Dinv * (arma::eye(sum_Q, sum_Q) - R_i);
-        b += Dinv * a_i;
+        // vec(Psi) has precision sum_i (z_i z_i') x D^{-1}(I - R_i) and linear term sum_i z_i x D^{-1} a_i (x: Kronecker product)
+        arma::vec z_i = trans(Znu.row(i));
+        G += arma::kron(z_i * trans(z_i), Dinv * (arma::eye(sum_Q, sum_Q) - R_i));
+        b += arma::kron(z_i, Dinv * a_i);
         R_list.push_back(R_i);
         Alpha.col(i) = rmvnorm(a_i, Omega_i);
       }
@@ -327,12 +335,13 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
         G = 0.5 * (G + G.t());
         arma::mat G_inv = arma::inv(G);
         G_inv = 0.5 * (G_inv + G_inv.t());
-        Nu = rmvnorm(G_inv * b, G_inv);
+        Psi = arma::reshape(rmvnorm(G_inv * b, G_inv), sum_Q, p_nu);
+        Nu = Psi.col(0);
         Alpha_tm = Alpha;
         int ind_tr = 0;
         for (int i = 0; i < N; i++) {
           if(b_control[i]==1) continue;
-          Alpha_tm.col(i) = Alpha.col(i) + R_list[ind_tr] * Nu;
+          Alpha_tm.col(i) = Alpha.col(i) + R_list[ind_tr] * Psi * trans(Znu.row(i));
           ind_tr++;
         }
       }
@@ -416,7 +425,7 @@ List run_mcmc(int nloop, int burnin, int thin, List Y_sparse, List time_sparse, 
       BETA_array.push_back(Beta);
       BETA_c_array.push_back(Beta_c);
       ALPHA_TM_array.push_back(Alpha_tm);
-      NU_array.push_back(Nu);
+      NU_array.push_back(Psi);
     }
   }
   
