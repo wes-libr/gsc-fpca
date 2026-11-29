@@ -26,6 +26,7 @@ The sampler also draws the scores with prior mean zero for treated units, which 
 | `simulation/` | Data generation, the competing methods, the simulation driver, and the scripts that summarize results and make the tables and Figure 3. | Section 3 and Appendix D: Tables 1, 2 and 13 to 17, Figure 3 |
 | `application/` | Data preparation, all model fits, diagnostics, figures, and table scripts for the NCANDA example. The data are not included. | Section 4 and Appendix B: Tables 3 to 8, Figures 4 to 10 |
 | `appendix_c/` | Numerical checks of the convergence and coverage results, and Figures 1 and 2. `prior_mean_zero/` holds an earlier sampler with prior mean zero for treated scores and a variant that also updates the mean and covariate coefficients with treated pre-treatment data. They are used only here. | Appendix C: Tables 9 to 12, Figures 1 and 2 |
+| `lean/` | Lean 4 / Mathlib formalization of the convergence results of Appendix C (prior mean zero and the separate prior mean ν): invariance, oracle expansions, stability lemmas with their constants, the rate theorems and Corollary (When convergence occurs). `lean/README.md` maps each theorem to the paper and lists what is not formalized. | Appendix C (Machine-checked verification) |
 
 Run each script from its own folder; paths are relative to it. Outputs are written to the same folder. Samplers are compiled into `cpp_cache/` on first use; when starting several workers in the same folder, start one first and let it finish compiling, so the others load the compiled code instead of compiling it at the same time.
 
@@ -144,6 +145,14 @@ Rscript fig_run.R 1 2 1 300 &       # Figures 1 and 2: worker 1 of 2, replicates
 Rscript fig_run.R 2 2 1 300 &
 wait
 Rscript make_figures.R
+```
+
+Machine-checked proofs (Lean 4, Mathlib pinned in `lean/lakefile.toml`):
+
+```sh
+cd lean
+lake exe cache get && lake build    # checks every proof; no sorry
+lake env lean Check.lean            # axioms used by each headline theorem
 ```
 
 ## Implementation notes
